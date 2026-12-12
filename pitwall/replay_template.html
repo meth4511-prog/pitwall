@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Race replay</title>
+<style>
+  :root { --bg:#0e1117; --panel:#161b24; --line:#262d3a; --txt:#e6e9ef; --dim:#8a93a6; --acc:#00d1b2; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--txt); font:13px/1.35 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  #wrap { display:grid; grid-template-columns: 1fr 330px; height:__HEIGHT__px; gap:8px; padding:8px; }
+  #left { display:flex; flex-direction:column; min-width:0; background:var(--panel); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  #hud { display:flex; gap:14px; align-items:center; padding:8px 12px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  #hud .big { font-size:18px; font-weight:700; font-variant-numeric:tabular-nums; }
+  #flag { padding:2px 10px; border-radius:4px; font-weight:700; display:none; }
+  #stage { position:relative; flex:1; min-height:0; }
+  canvas { position:absolute; inset:0; width:100%; height:100%; }
+  #ticker { padding:6px 12px; border-top:1px solid var(--line); color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-height:28px; }
+  #controls { display:flex; gap:6px; align-items:center; padding:8px 12px; border-top:1px solid var(--line); }
+  #controls button { background:#222a38; color:var(--txt); border:1px solid var(--line); border-radius:6px; padding:5px 9px; cursor:pointer; font:inherit; }
+  #controls button.on { background:var(--acc); color:#001; border-color:var(--acc); font-weight:700; }
+  #seek { flex:1; accent-color:var(--acc); }
+  #right { display:flex; flex-direction:column; gap:8px; min-height:0; }
+  #board { background:var(--panel); border:1px solid var(--line); border-radius:10px; overflow:auto; flex:1; }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+  th { position:sticky; top:0; background:var(--panel); color:var(--dim); font-weight:600; text-align:left; padding:6px 6px; border-bottom:1px solid var(--line); }
+  td { padding:4px 6px; border-bottom:1px solid #1d2330; white-space:nowrap; }
+  tr.sel td { background:#1f2a3a; }
+  tr { cursor:pointer; }
+  .bar { display:inline-block; width:4px; height:14px; vertical-align:middle; margin-right:6px; border-radius:2px; }
+  .tyre { display:inline-flex; width:18px; height:18px; border-radius:50%; align-items:center; justify-content:center; font-size:10px; font-weight:800; color:#111; border:2px solid #111; }
+  .dim { color:var(--dim); }
+  .pit { color:#ffb020; font-weight:700; }
+  #card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:10px 12px; }
+  .gauge { height:8px; background:#222a38; border-radius:4px; overflow:hidden; margin:3px 0 8px; }
+  .gauge > div { height:100%; }
+  #gapmode { font-size:11px; color:var(--acc); cursor:pointer; }
+  @media (max-width: 800px) { #wrap { grid-template-columns: 1fr; height:auto; } #left { height:60vh; } }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="left">
+    <div id="hud">
+      <span class="big" id="lap">LAP -</span>
+      <span class="big" id="clock">00:00:00</span>
+      <span id="flag"></span>
+      <span class="dim" id="title"></span>
+    </div>
+    <div id="stage"><canvas id="cv"></canvas></div>
+    <div id="ticker">Race control messages appear here</div>
+    <div id="controls">
+      <button id="play">▶ Play</button>
+      <span id="speeds"></span>
+      <input id="seek" type="range" min="0" max="1000" value="0" step="1">
+      <span class="dim" id="tpos"></span>
+    </div>
+  </div>
+  <div id="right">
+    <div id="board">
+      <table>
+        <thead><tr><th>P</th><th>Driver</th><th id="gapmode" title="Click to switch">Gap ⇄</th><th>Tyre</th><th>km/h</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <div id="card"><div class="dim">Click a driver for live telemetry</div></div>
+  </div>
+</div>
+<script>
+const D = /*__DATA__*/null;
+(function () {
+  const cv = document.getElementById("cv"), ctx = cv.getContext("2d");
+  const N = D.n, dt = D.frame_dt, T = (N - 1) * dt;
+  let t = 0, playing = false, speed = 10, sel = null, gapMode = "gap", last = null;
+
+  // ---- geometry: fit the track in the canvas (y axis flipped) ----
+  let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
+  for (const [x, y] of D.outline) { xmin = Math.min(xmin, x); xmax = Math.max(xmax, x); ymin = Math.min(ymin, y); ymax = Math.max(ymax, y); }
+  let scale = 1, ox = 0, oy = 0, W = 0, H = 0;
+  function resize() {
+    const r = cv.parentElement.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+    W = r.width; H = r.height; cv.width = W * dpr; cv.height = H * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const pad = 30; scale = Math.min((W - 2 * pad) / (xmax - xmin), (H - 2 * pad) / (ymax - ymin));
+    ox = (W - (xmax - xmin) * scale) / 2; oy = (H - (ymax - ymin) * scale) / 2; draw();
+  }
+  const px = x => ox + (x - xmin) * scale, py = y => H - (oy + (y - ymin) * scale);
+
+  // ---- lookups: last event at or before time t (events sorted by time) ----
+  const byDriver = (ev, key) => { const m = {}; for (const e of ev) (m[e[1]] = m[e[1]] || []).push(e); return m; };
+  const posEv = byDriver(D.pos), gapEv = byDriver(D.gaps), lapEv = byDriver(D.laps);
+  function lastBefore(arr, tt) {
+    if (!arr || !arr.length || arr[0][0] > tt) return null;
+    let lo = 0, hi = arr.length - 1;
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (arr[mid][0] <= tt) lo = mid; else hi = mid - 1; }
+    return arr[lo];
+  }
+  function tyreFor(n, lap) {
+    for (const s of D.tyres) if (s[0] === n && lap >= s[1] && lap <= s[2]) return { c: s[3], age: s[4] + lap - s[1] + 1 };
+    return null;
+  }
+  function inPit(n, tt) { for (const p of D.pits) if (p[0] === n && tt >= p[1] && tt <= p[2]) return true; return false; }
+  function flagAt(tt) { for (const f of D.flags) if (tt >= f[0] && tt <= f[1]) return f[2]; return null; }
+  function carXY(d, tt) {
+    const f = tt / dt, i = Math.floor(f), a = f - i;
+    if (i < 0 || i >= N - 1) return null;
+    const x0 = d.x[i], x1 = d.x[i + 1], y0 = d.y[i], y1 = d.y[i + 1];
+    if (x0 == null || x1 == null) return null;
+    return [(x0 + (x1 - x0) * a) / 10, (y0 + (y1 - y0) * a) / 10];
+  }
+  const telAt = (arr, tt) => arr ? arr[Math.max(0, Math.min(arr.length - 1, Math.round(tt / D.tel_dt)))] : null;
+  const fmt = s => { s = Math.max(0, s); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = Math.floor(s % 60); return `${String(h).padStart(2,"0")}:${String(m).padStart(2,"0")}:${String(x).padStart(2,"0")}`; };
+  const gapTxt = g => g == null ? "" : (typeof g === "number" ? (g === 0 ? "" : "+" + g.toFixed(3)) : g);
+
+  // ---- drawing ----
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+    ctx.lineJoin = "round"; ctx.lineCap = "round";
+    ctx.beginPath(); D.outline.forEach(([x, y], i) => i ? ctx.lineTo(px(x), py(y)) : ctx.moveTo(px(x), py(y))); ctx.closePath();
+    ctx.strokeStyle = "#2b3342"; ctx.lineWidth = 14; ctx.stroke();
+    ctx.strokeStyle = "#3b4558"; ctx.lineWidth = 2; ctx.stroke();
+    // start / finish line, perpendicular to the track direction
+    const [[sx, sy], [tx, ty]] = D.start, ang = Math.atan2(py(ty) - py(sy), px(tx) - px(sx)) + Math.PI / 2;
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = 3; ctx.beginPath();
+    ctx.moveTo(px(sx) + 11 * Math.cos(ang), py(sy) + 11 * Math.sin(ang)); ctx.lineTo(px(sx) - 11 * Math.cos(ang), py(sy) - 11 * Math.sin(ang)); ctx.stroke();
+    ctx.fillStyle = "#5d6880"; ctx.font = "10px system-ui";
+    for (const [c, x, y] of D.corners) ctx.fillText("C" + c, px(x) + 9, py(y) - 9);
+    // cars (selected one drawn last, on top)
+    const order = D.drivers.slice().sort((a, b) => (a.n === sel) - (b.n === sel));
+    for (const d of order) {
+      if (D.outs[d.n] !== undefined && t > D.outs[d.n]) continue;
+      const p = carXY(d, t); if (!p) continue;
+      const X = px(p[0]), Y = py(p[1]), r = d.n === sel ? 8 : 6;
+      ctx.beginPath(); ctx.arc(X, Y, r, 0, 2 * Math.PI); ctx.fillStyle = d.col; ctx.fill();
+      ctx.lineWidth = d.n === sel ? 3 : 1.5; ctx.strokeStyle = d.n === sel ? "#fff" : "#0b0e14"; ctx.stroke();
+      ctx.font = (d.n === sel ? "bold 12px" : "11px") + " system-ui"; ctx.fillStyle = "#e6e9ef"; ctx.fillText(d.code, X + 9, Y + 4);
+    }
+  }
+
+  function updateBoard() {
+    const rows = [];
+    for (const d of D.drivers) {
+      const pe = lastBefore(posEv[d.n], t), ge = lastBefore(gapEv[d.n], t), le = lastBefore(lapEv[d.n], t);
+      const lap = le ? le[2] : 0, ty = lap ? tyreFor(d.n, lap) : null, out = D.outs[d.n] !== undefined && t > D.outs[d.n];
+      rows.push({ d, pos: pe ? pe[2] : 99, gap: ge ? (gapMode === "gap" ? ge[2] : ge[3]) : null, lap, ty, out,
+                  pit: inPit(d.n, t), v: telAt(d.v, t) });
+    }
+    rows.sort((a, b) => (a.out - b.out) || (a.pos - b.pos));
+    const leaderLap = rows.length ? rows[0].lap : 0;
+    document.getElementById("lap").textContent = `LAP ${Math.min(Math.max(leaderLap, 0), D.total_laps)}/${D.total_laps}`;
+    document.getElementById("rows").innerHTML = rows.map(r => {
+      const tc = r.ty ? (D.compound_colours[r.ty.c] || "#888") : "#333", tl = r.ty ? r.ty.c[0] : "?";
+      const status = r.out ? '<span class="dim">OUT</span>' : r.pit ? '<span class="pit">PIT</span>' : gapTxt(r.gap);
+      return `<tr data-n="${r.d.n}" class="${r.d.n === sel ? "sel" : ""}"><td>${r.pos < 99 ? r.pos : "-"}</td>` +
+        `<td><span class="bar" style="background:${r.d.col}"></span>${r.d.code}</td><td>${status}</td>` +
+        `<td><span class="tyre" style="background:${tc}">${tl}</span> <span class="dim">${r.ty ? r.ty.age : ""}</span></td>` +
+        `<td>${r.v == null || r.out ? "" : r.v}</td></tr>`;
+    }).join("");
+    const fl = flagAt(t), fe = document.getElementById("flag");
+    if (fl) { fe.style.display = "inline-block"; fe.textContent = fl === "SC" ? "SAFETY CAR" : fl === "VSC" ? "VIRTUAL SAFETY CAR" : "RED FLAG";
+              fe.style.background = fl === "RED" ? "#e10600" : "#ffd12e"; fe.style.color = fl === "RED" ? "#fff" : "#111"; }
+    else fe.style.display = "none";
+    const m = lastBefore(D.msgs.map(x => [x[0], 0, x[1]]), t);
+    document.getElementById("ticker").textContent = m ? `[${fmt(m[0] - D.race_start)}] ${m[2]}` : "";
+    updateCard();
+  }
+
+  function updateCard() {
+    const card = document.getElementById("card");
+    const d = D.drivers.find(x => x.n === sel);
+    if (!d) { card.innerHTML = '<div class="dim">Click a driver for live telemetry</div>'; return; }
+    const v = telAt(d.v, t), g = telAt(d.g, t), th = telAt(d.th, t), br = telAt(d.br, t);
+    card.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:baseline"><b style="font-size:16px"><span class="bar" style="background:${d.col}"></span>${d.code}</b><span class="dim">${d.team}</span></div>` +
+      `<div style="display:flex;gap:18px;margin:6px 0 8px"><div><div class="dim">Speed</div><div class="big" style="font-size:22px;font-weight:700">${v ?? "-"} <span class="dim" style="font-size:12px">km/h</span></div></div>` +
+      `<div><div class="dim">Gear</div><div style="font-size:22px;font-weight:700">${g ?? "-"}</div></div></div>` +
+      `<div class="dim">Throttle ${th ?? 0}%</div><div class="gauge"><div style="width:${th ?? 0}%;background:#2ecc71"></div></div>` +
+      `<div class="dim">Brake</div><div class="gauge"><div style="width:${br ? 100 : 0}%;background:#e74c3c"></div></div>`;
+  }
+
+  // ---- controls ----
+  const seek = document.getElementById("seek"), playBtn = document.getElementById("play");
+  const sp = document.getElementById("speeds");
+  [1, 2, 5, 10, 30, 60].forEach(s => { const b = document.createElement("button"); b.textContent = s + "×"; b.onclick = () => { speed = s; mark(); }; b.dataset.s = s; sp.appendChild(b); });
+  function mark() { sp.querySelectorAll("button").forEach(b => b.classList.toggle("on", +b.dataset.s === speed)); }
+  mark();
+  playBtn.onclick = () => { playing = !playing; playBtn.textContent = playing ? "❚❚ Pause" : "▶ Play"; last = null; if (playing) requestAnimationFrame(loop); };
+  seek.oninput = () => { t = seek.value / 1000 * T; refresh(); };
+  document.getElementById("gapmode").onclick = () => { gapMode = gapMode === "gap" ? "int" : "gap"; document.getElementById("gapmode").textContent = (gapMode === "gap" ? "Gap" : "Interval") + " ⇄"; updateBoard(); };
+  document.getElementById("rows").onclick = e => { const tr = e.target.closest("tr"); if (!tr) return; const n = +tr.dataset.n; sel = sel === n ? null : n; refresh(); };
+  document.addEventListener("keydown", e => { if (e.code === "Space") { e.preventDefault(); playBtn.click(); } });
+  document.getElementById("title").textContent = D.title;
+
+  let boardTick = 0;
+  function refresh() {
+    draw(); updateBoard(); seek.value = Math.round(t / T * 1000);
+    document.getElementById("clock").textContent = fmt(t - D.race_start);
+    document.getElementById("tpos").textContent = Math.round(t / T * 100) + "%";
+  }
+  function loop(ts) {
+    if (!playing) return;
+    if (last != null) t = Math.min(T, t + (ts - last) / 1000 * speed);
+    last = ts;
+    draw();
+    document.getElementById("clock").textContent = fmt(t - D.race_start);
+    if (ts - boardTick > 200) { boardTick = ts; updateBoard(); seek.value = Math.round(t / T * 1000); }
+    if (t >= T) { playing = false; playBtn.textContent = "▶ Play"; }
+    requestAnimationFrame(loop);
+  }
+  window.addEventListener("resize", resize);
+  t = D.race_start; resize(); refresh();
+})();
+</script>
+</body>
+</html>
